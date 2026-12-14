@@ -13,7 +13,7 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 | 2 | Missed-call detection | **built and tested on documented fields; queue/wait mapping provisional until real test calls** |
 | 3 | Sender (dry run) | **built and tested locally (dry run + concurrency proof); SMA order lookup not available yet** |
 | 4 | Go live | not started |
-| 5 | Reporting | not started |
+| 5 | Reporting | **built and tested locally; recovered orders need the SMA order lookup** |
 
 ## Layout
 
@@ -24,8 +24,10 @@ supabase/
   migrations/20261214100000_telephony_missed_call_detection.sql
   migrations/20261214110000_telephony_sender.sql
   migrations/20261214120000_telephony_cron.sql
+  migrations/20261214130000_telephony_reporting.sql
   tests/missed_call_detection_test.sql          psql -f (runs in a rolled-back transaction)
   tests/sender_test.sql                         psql -f (runs in a rolled-back transaction)
+  tests/reporting_test.sql                      psql -f (runs in a rolled-back transaction)
   tests/concurrency/run_concurrency.sh          no-double-send proof (local DB + mock Graph API only)
   functions/
     yeastar-webhook/index.ts                    Deno entrypoint (direct Postgres insert)
@@ -108,6 +110,41 @@ pg_cron runs `telephony.invoke_processor()` every minute. It POSTs to `process-m
 **SMA order lookup (not built yet).** It's an SMA change. Contract in `_shared/orderLookup.ts`:
 - Request: `POST {phone_e164, since}` with a Bearer token.
 - Response: `{has_order: boolean}`.
+
+## Reporting (Phase 5)
+
+**`telephony.v_missed_call_recovery`** gives one row per Riyadh calendar day of the missed call:
+
+| Group | Columns |
+|---|---|
+| Volume | `missed_calls`, `messages_sent` |
+| Skipped | `skipped`, `skipped_by_reason` (jsonb) |
+| Cancelled | `cancelled`, `cancelled_answered`, `cancelled_ordered` |
+| Other states | `failed`, `in_progress` |
+| Recovery | `recovered_orders`, `recovered_customers`, `recovered_order_value`, `recovery_rate` |
+| Dry-run baseline | `dry_run_would_send`, `dry_run_orders_2h`, `dry_run_order_value` |
+| Completeness | `attribution_pending` |
+
+**`telephony.v_missed_call_outcomes`** has the same outcomes in long form (`day, status, reason, calls`), for charts.
+
+**What counts as recovered:**
+- A non-cancelled SMA order from the same number.
+- Placed within **2 hours after the message** (`sent_at`).
+- `recovery_rate` is recovered customers ÷ sent messages whose window has been checked.
+
+**Dry-run baseline:** the same measure taken from would-be messages, when nothing was sent. It shows how many people order anyway.
+
+**How orders get in:**
+- SMA's orders are in another project.
+- After a message's 2-hour window closes, each `process-missed-calls` run copies that number's orders in the window into the append-only `telephony.recovered_orders`.
+- The database enforces the window itself.
+- A day's figures are final when `attribution_pending = 0`.
+
+**Access:** the dashboard reads through the NOLOGIN role `telephony_report_reader`. It can select the two views and nothing else, and the views expose no phone numbers. The owner creates the login:
+
+```sql
+create role call_center_dashboard login password '<strong password>' in role telephony_report_reader;
+```
 
 ## Deploy (when the new Supabase project exists)
 

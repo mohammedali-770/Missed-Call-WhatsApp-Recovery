@@ -15,7 +15,7 @@
  * re-sent.
  */
 import { buildTemplateMessage, renderUrlParam, type SendOutcome } from '../_shared/whatsapp.ts';
-import type { OrderCheck } from '../_shared/orderLookup.ts';
+import type { OrderCheck, SmaOrder } from '../_shared/orderLookup.ts';
 
 export interface ClaimedRow {
   missed_call_id: number;
@@ -123,4 +123,42 @@ export async function processBatch(deps: ProcessorDeps, limit = 20): Promise<Run
     });
   }
   return summary;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: recovery attribution. For messages whose 2-hour window has closed,
+// copy the number's SMA orders in that window. 'unavailable' leaves the row
+// for the next run.
+// ---------------------------------------------------------------------------
+export interface AttributionDue {
+  missed_call_id: number;
+  caller_e164: string;
+  window_start: Date;
+  window_end: Date;
+}
+
+export interface AttributionDeps {
+  due: (limit: number) => Promise<AttributionDue[]>;
+  listOrders: (phoneE164: string, since: Date, until: Date) => Promise<SmaOrder[] | 'unavailable'>;
+  record: (missedCallId: number, orders: SmaOrder[]) => Promise<number>;
+  log?: (msg: string, fields: Record<string, unknown>) => void;
+}
+
+export interface AttributionSummary { due: number; attributed: number; unavailable: number; orders: number }
+
+export async function attributeBatch(deps: AttributionDeps, limit = 20): Promise<AttributionSummary> {
+  const log = deps.log ?? ((msg, f) => console.log(JSON.stringify({ msg, ...f })));
+  const rows = await deps.due(limit);
+  const s: AttributionSummary = { due: rows.length, attributed: 0, unavailable: 0, orders: 0 };
+  for (const r of rows) {
+    const orders = await deps.listOrders(r.caller_e164, new Date(r.window_start), new Date(r.window_end));
+    if (orders === 'unavailable') { s.unavailable += 1; continue; }
+    try {
+      s.orders += await deps.record(r.missed_call_id, orders);
+      s.attributed += 1;
+    } catch (e) {
+      log('attribution_record_failed', { missed_call_id: r.missed_call_id, error: e instanceof Error ? e.message.slice(0, 200) : 'unknown' });
+    }
+  }
+  return s;
 }

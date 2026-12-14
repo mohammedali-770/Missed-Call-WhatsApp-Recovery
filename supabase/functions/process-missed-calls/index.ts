@@ -10,13 +10,14 @@
 //   WHATSAPP_GRAPH_VERSION       optional, default v25.0 (what SMA runs)
 //   WHATSAPP_GRAPH_BASE          optional, default https://graph.facebook.com
 //                                (overridden only by the local concurrency test)
-//   SMA_ORDER_LOOKUP_URL/_TOKEN  optional until SMA exposes the lookup
+//   SMA_ORDER_LOOKUP_URL/_TOKEN  optional until SMA exposes the lookup (used before
+//                                sending, and for recovery attribution afterwards)
 //   SUPABASE_DB_URL              provided by Supabase
 import postgres from 'npm:postgres@3.4.5';
 import { timingSafeEqual } from '../_shared/yeastarSignature.ts';
-import { createOrderLookup } from '../_shared/orderLookup.ts';
+import { createOrderLister, createOrderLookup, type SmaOrder } from '../_shared/orderLookup.ts';
 import { classifySendResponse, sanitizeProviderResponse } from '../_shared/whatsapp.ts';
-import { type ClaimedRow, type Completion, processBatch, type SendResult } from './processor.ts';
+import { attributeBatch, type AttributionDue, type ClaimedRow, type Completion, processBatch, type SendResult } from './processor.ts';
 
 const SEND_TIMEOUT_MS = 10_000;
 
@@ -71,9 +72,18 @@ async function send(body: Record<string, unknown>): Promise<SendResult> {
   };
 }
 
-const lookupOrder = createOrderLookup({
-  url: Deno.env.get('SMA_ORDER_LOOKUP_URL'), token: Deno.env.get('SMA_ORDER_LOOKUP_TOKEN'),
-});
+const lookupCfg = { url: Deno.env.get('SMA_ORDER_LOOKUP_URL'), token: Deno.env.get('SMA_ORDER_LOOKUP_TOKEN') };
+const lookupOrder = createOrderLookup(lookupCfg);
+const listOrders = createOrderLister(lookupCfg);
+
+const attributionDue = async (limit: number) =>
+  (await db()`select * from telephony.attribution_due(${limit})`) as unknown as AttributionDue[];
+
+async function recordAttribution(missedCallId: number, orders: SmaOrder[]): Promise<number> {
+  const s = db();
+  const [r] = await s`select telephony.record_attribution(${missedCallId}, ${s.json(orders as never)}) as n`;
+  return Number(r?.n ?? 0);
+}
 
 Deno.serve(async (req) => {
   if (req.method !== 'POST') return Response.json({ error: 'method_not_allowed' }, { status: 405 });
@@ -84,7 +94,14 @@ Deno.serve(async (req) => {
   }
   try {
     const summary = await processBatch({ claim, complete, lookupOrder, send });
-    return Response.json({ status: 'ok', ...summary });
+    // Attribution never blocks sending: it runs after, and its failure is logged only.
+    let attribution: unknown = null;
+    try {
+      attribution = await attributeBatch({ due: attributionDue, listOrders, record: recordAttribution });
+    } catch (e) {
+      console.error(JSON.stringify({ msg: 'attribution_failed', error: e instanceof Error ? e.message.slice(0, 200) : 'unknown' }));
+    }
+    return Response.json({ status: 'ok', ...summary, attribution });
   } catch (e) {
     console.error(JSON.stringify({ msg: 'process_missed_calls_failed', error: e instanceof Error ? e.message.slice(0, 200) : 'unknown' }));
     return Response.json({ error: 'run_failed' }, { status: 500 });

@@ -100,3 +100,38 @@ Deno.test('order lookup: not configured / bad answer -> unavailable; boolean hon
   const throwing = createOrderLookup({ url: 'http://x', token: 't', fetchImpl: () => Promise.reject(new Error('down')) });
   assertEquals(await throwing('+966501234567', new Date()), 'unavailable');
 });
+
+// ---- Phase 5: attribution ----------------------------------------------------
+import { createOrderLister, type SmaOrder } from '../_shared/orderLookup.ts';
+import { attributeBatch } from '../process-missed-calls/processor.ts';
+
+Deno.test('order lister: valid list parsed; malformed or unavailable -> unavailable', async () => {
+  const mk = (status: number, body: unknown) => createOrderLister({
+    url: 'http://x', token: 't', fetchImpl: () => Promise.resolve(new Response(JSON.stringify(body), { status })),
+  });
+  const d = new Date('2026-12-10T10:00:00Z');
+  assertEquals(await mk(200, { has_order: true, orders: [{ order_ref: 'o1', order_number: 'SM-1', created_at: '2026-12-10T10:30:00Z', total: 52.5, status: 'delivered' }] })('+966500000001', d, d),
+    [{ order_ref: 'o1', order_number: 'SM-1', created_at: '2026-12-10T10:30:00Z', total: 52.5, status: 'delivered' }]);
+  assertEquals(await mk(200, { has_order: false, orders: [] })('+966500000001', d, d), []);
+  assertEquals(await mk(200, { has_order: true })('+966500000001', d, d), 'unavailable', 'no orders array');
+  assertEquals(await mk(200, { orders: [{ order_ref: 'o1', created_at: 'yesterday' }] })('+966500000001', d, d), 'unavailable');
+  assertEquals(await mk(500, {})('+966500000001', d, d), 'unavailable');
+  assertEquals(await createOrderLister({ url: undefined, token: undefined })('+966500000001', d, d), 'unavailable');
+});
+
+Deno.test('attributeBatch: unavailable left for next run; recorded counted; record error logged not thrown', async () => {
+  const recorded: [number, SmaOrder[]][] = [];
+  const due = [
+    { missed_call_id: 1, caller_e164: '+966500000001', window_start: new Date(), window_end: new Date() },
+    { missed_call_id: 2, caller_e164: '+966500000002', window_start: new Date(), window_end: new Date() },
+    { missed_call_id: 3, caller_e164: '+966500000003', window_start: new Date(), window_end: new Date() },
+  ];
+  const s = await attributeBatch({
+    due: () => Promise.resolve(due),
+    listOrders: (p) => Promise.resolve(p.endsWith('2') ? 'unavailable' as const : [{ order_ref: 'o' + p.slice(-1), order_number: null, created_at: new Date().toISOString(), total: 10, status: null }]),
+    record: (id, o) => { if (id === 3) return Promise.reject(new Error('db')); recorded.push([id, o]); return Promise.resolve(o.length); },
+    log: () => {},
+  });
+  assertEquals(s, { due: 3, attributed: 1, unavailable: 1, orders: 1 });
+  assertEquals(recorded.map((r) => r[0]), [1]);
+});
