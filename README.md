@@ -10,7 +10,7 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 |---|---|---|
 | 0 | Investigation | done |
 | 1 | Webhook receiver + raw event capture | **built and tested locally; waiting for the Supabase project** |
-| 2 | Missed-call detection | not started |
+| 2 | Missed-call detection | **built and tested on documented fields; queue/wait mapping provisional until real test calls** |
 | 3 | Sender (dry run) | not started |
 | 4 | Go live | not started |
 | 5 | Reporting | not started |
@@ -21,6 +21,8 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 supabase/
   config.toml                                   verify_jwt=false for yeastar-webhook; telephony NOT in [api].schemas
   migrations/20261214090000_telephony_pbx_events.sql
+  migrations/20261214100000_telephony_missed_call_detection.sql
+  tests/missed_call_detection_test.sql          psql -f (runs in a rolled-back transaction)
   functions/
     yeastar-webhook/index.ts                    Deno entrypoint (direct Postgres insert)
     yeastar-webhook/handler.ts                  request handling (tested)
@@ -39,6 +41,33 @@ Per Yeastar's "Monitor Events via Webhook" guide, the PBX signs each request wit
 - Debug flag `YEASTAR_STORE_INVALID_SIGNATURES=true` (default off) still answers 401, but stores the request with `signature_valid=false`. Use it only if real PBX requests fail verification, to see what was sent. Turn it off afterwards, because while it's on anyone can write rows.
 - Idempotency: `body_sha256` is unique. A PBX retry resends the same bytes and is answered 200 without a second row.
 - Store failure → **500**, so the PBX retries.
+
+## Missed-call detection (Phase 2)
+
+An AFTER INSERT trigger on `pbx_events` runs `telephony.detect_from_event()`. It writes at most one `telephony.missed_calls` row per `call_id`, for calls that are **inbound, not ANSWERED, and waited at least `min_wait_seconds`**.
+
+| Outcome | `status` | `skip_reason` |
+|---|---|---|
+| Saudi mobile (normalized to `+9665XXXXXXXX`), configured queue | `pending`, `send_after = called_at + delay_minutes` | |
+| Landline, 800/920, short code | `skipped` | `not_saudi_mobile` |
+| Foreign number | `skipped` | `not_saudi_number` |
+| Withheld / anonymous / empty | `skipped` | `withheld_caller` / `no_caller_id` |
+| Extension (6 digits or fewer) | `skipped` | `internal_extension` |
+| Queue can't be confirmed from the payload | `skipped` | `queue_unverified` |
+
+Not recorded at all: answered calls, internal and outbound calls, waits under `min_wait_seconds`, and events with an invalid signature.
+
+**Provisional:**
+- All Yeastar field knowledge lives in `telephony.extract_call()`. It uses only documented 30012 fields, and 30012 has **no queue number or wait time**.
+- A queue matches only when `call_to` is in `settings.queue_numbers`. Anything else is `queue_unverified`, so it is visible but never messaged.
+- Wait is `call_duration - talk_duration`.
+- `time_start` is read as Asia/Riyadh.
+- After the real test calls, only `extract_call()` changes. Then run `select * from telephony.reprocess_events();`. It re-evaluates `skipped` and `pending` rows that were never sent, and never touches anything further along.
+
+If detection throws an error, the raw event is still stored, so the PBX gets a 200 and the error appears as a Postgres WARNING.
+
+`telephony.settings` (single row): `enabled=false`, `dry_run=true`, `delay_minutes=3`, `min_wait_seconds=5`, `cooldown_hours=24`, `template_name`, `template_lang='ar'`, `queue_numbers={6400}`.
+`telephony.opt_outs`: numbers that are never messaged (checked at send time, Phase 3).
 
 ## Deploy (when the new Supabase project exists)
 
@@ -97,3 +126,9 @@ from telephony.pbx_events where call_id = '<call_id>' order by id;
 cd supabase/functions
 deno task test
 ```
+
+```bash
+psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/missed_call_detection_test.sql
+```
+
+Run the SQL test against a **local or branch database only**. It rolls back everything it does.
