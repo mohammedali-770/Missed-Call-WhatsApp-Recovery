@@ -155,8 +155,10 @@ create or replace function telephony.extract_call(
   out is_candidate boolean,   -- an event we detect from at all
   out call_id      text,
   out inbound      boolean,
+  out direction    text,      -- 'inbound' | 'outbound' | 'internal' | other, lowercased
   out answered     boolean,
   out caller_raw   text,
+  out callee_raw   text,
   out called_at    timestamptz,
   out wait_seconds integer,
   out queue_match  boolean    -- true / false / null = unknown
@@ -184,11 +186,13 @@ begin
   is_candidate := true;
 
   -- Documented: type internal | inbound | outbound (casing varies in the docs).
-  inbound := lower(btrim(coalesce(m ->> 'type', ''))) = 'inbound';
+  direction := lower(btrim(coalesce(m ->> 'type', '')));
+  inbound := direction = 'inbound';
   -- Documented: ANSWERED | NO ANSWER | BUSY | VOICEMAIL | ABANDONED.
   v_status := upper(btrim(coalesce(m ->> 'status', '')));
   answered := v_status = 'ANSWERED';
   caller_raw := m ->> 'call_from';
+  callee_raw := m ->> 'call_to';
 
   -- time_start is "YYYY-MM-DD HH:MM:SS" with no zone; taken as PBX local time,
   -- assumed Asia/Riyadh (to verify against received_at with real calls).

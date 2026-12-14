@@ -17,3 +17,8 @@ major_version = 17
 # (Base64 HMAC-SHA256 of the raw body, secret YEASTAR_WEBHOOK_SECRET).
 [functions.yeastar-webhook]
 verify_jwt = false
+
+# Missed-call sender, run every minute by pg_cron. No JWT: authenticated by
+# X-Cron-Secret (PROCESS_MISSED_CALLS_SECRET) inside the function.
+[functions.process-missed-calls]
+verify_jwt = false

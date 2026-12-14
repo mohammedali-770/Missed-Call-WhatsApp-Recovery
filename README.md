@@ -11,7 +11,7 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 | 0 | Investigation | done |
 | 1 | Webhook receiver + raw event capture | **built and tested locally; waiting for the Supabase project** |
 | 2 | Missed-call detection | **built and tested on documented fields; queue/wait mapping provisional until real test calls** |
-| 3 | Sender (dry run) | not started |
+| 3 | Sender (dry run) | **built and tested locally (dry run + concurrency proof); SMA order lookup not available yet** |
 | 4 | Go live | not started |
 | 5 | Reporting | not started |
 
@@ -22,10 +22,18 @@ supabase/
   config.toml                                   verify_jwt=false for yeastar-webhook; telephony NOT in [api].schemas
   migrations/20261214090000_telephony_pbx_events.sql
   migrations/20261214100000_telephony_missed_call_detection.sql
+  migrations/20261214110000_telephony_sender.sql
+  migrations/20261214120000_telephony_cron.sql
   tests/missed_call_detection_test.sql          psql -f (runs in a rolled-back transaction)
+  tests/sender_test.sql                         psql -f (runs in a rolled-back transaction)
+  tests/concurrency/run_concurrency.sh          no-double-send proof (local DB + mock Graph API only)
   functions/
     yeastar-webhook/index.ts                    Deno entrypoint (direct Postgres insert)
     yeastar-webhook/handler.ts                  request handling (tested)
+    process-missed-calls/index.ts               sender entrypoint (cron-secret auth, Graph POST, DB)
+    process-missed-calls/processor.ts           per-row steps (tested)
+    _shared/whatsapp.ts                         template body + response handling (ported from SMA)
+    _shared/orderLookup.ts                      SMA order lookup client (endpoint not built yet)
     _shared/yeastarSignature.ts                 X-Signature verification
     _shared/yeastarEvent.ts                     envelope parsing (event_type, call_id)
     tests/yeastar_webhook_test.ts               deno task test
@@ -69,6 +77,38 @@ If detection throws an error, the raw event is still stored, so the PBX gets a 2
 `telephony.settings` (single row): `enabled=false`, `dry_run=true`, `delay_minutes=3`, `min_wait_seconds=5`, `cooldown_hours=24`, `template_name`, `template_lang='ar'`, `queue_numbers={6400}`.
 `telephony.opt_outs`: numbers that are never messaged (checked at send time, Phase 3).
 
+## Sender (Phase 3)
+
+pg_cron runs `telephony.invoke_processor()` every minute. It POSTs to `process-missed-calls` with header `X-Cron-Secret`, and the function then does the following:
+
+1. **`telephony.claim_due(20)`** locks due `pending` rows (`FOR UPDATE SKIP LOCKED`) and serializes per number with an advisory lock. It re-checks each row at send time:
+
+   | Check, in order | Result |
+   |---|---|
+   | `settings.enabled = false` | `skipped / disabled` |
+   | number in `opt_outs` | `skipped / opted_out` |
+   | an ANSWERED call with them after the miss (they called back, or we did) | `cancelled / answered_after_call` |
+   | messaged within `cooldown_hours`, or another row for the number is `sending` | `skipped / cooldown` |
+   | live and no `template_name` | `skipped / not_configured` |
+   | otherwise | `sending` (claim token, `attempts + 1`) |
+
+2. **SMA order lookup.** `ordered` → `cancelled / ordered_after_call`.
+3. **Dry run.** If `dry_run` is on, nothing is sent: the exact Graph request is logged and the row becomes `skipped / dry_run`.
+4. **Live.**
+   - If the order lookup couldn't answer and `order_check_required` is on → `skipped / order_check_unavailable`.
+   - Otherwise the template is sent and `wamid` is stored.
+5. **`telephony.complete_send()`** records the outcome in the append-only `telephony.send_attempts`. A claim completes at most once.
+
+**No double-sends.** WhatsApp has no idempotency key, so the row's state is the guarantee:
+- **One claim per attempt.** A row is claimed once per attempt, under lock.
+- **Retries only on a definite "not sent".** That means a 429/5xx or a transient Meta error code. Retries happen at most twice, with 2 and 10 minute backoff, then the row is `failed`.
+- **Ambiguous outcomes are never retried.** A timeout or a worker that died mid-send ends `failed`, never re-sent.
+- **Proven by `tests/concurrency/run_concurrency.sh`.**
+
+**SMA order lookup (not built yet).** It's an SMA change. Contract in `_shared/orderLookup.ts`:
+- Request: `POST {phone_e164, since}` with a Bearer token.
+- Response: `{has_order: boolean}`.
+
 ## Deploy (when the new Supabase project exists)
 
 PowerShell or bash, from the repo root:
@@ -86,6 +126,28 @@ supabase functions deploy yeastar-webhook
 ```
 
 Set the secret in **Dashboard → Edge Functions → Secrets**: `YEASTAR_WEBHOOK_SECRET` = the 32-character secret shown in the PBX. The dashboard keeps it out of shell history.
+
+```bash
+supabase functions deploy process-missed-calls
+```
+
+Edge Function secrets (Dashboard → Edge Functions → Secrets):
+
+| Secret | When |
+|---|---|
+| `YEASTAR_WEBHOOK_SECRET` | now |
+| `PROCESS_MISSED_CALLS_SECRET` | now. Use a long random value, the same one as the Vault secret below. |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Phase 4 only. Preferably a separate System User token, not SMA's. |
+| `SMA_ORDER_LOOKUP_URL`, `SMA_ORDER_LOOKUP_TOKEN` | once SMA exposes the lookup |
+
+Vault secrets (Dashboard → Project Settings → Vault), read by the cron job:
+
+| Name | Value |
+|---|---|
+| `mcwr_project_url` | `https://<PROJECT_REF>.supabase.co` |
+| `mcwr_process_secret` | same value as `PROCESS_MISSED_CALLS_SECRET` |
+
+Until both Vault secrets exist, each cron tick does nothing. Nothing is sent while `enabled = false` (the default), and nothing real is sent while `dry_run = true` (also the default). For a dry run, set `enabled = true` and leave `dry_run = true`.
 
 Function URL: `https://<PROJECT_REF>.supabase.co/functions/v1/yeastar-webhook`
 
@@ -131,4 +193,14 @@ deno task test
 psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/missed_call_detection_test.sql
 ```
 
-Run the SQL test against a **local or branch database only**. It rolls back everything it does.
+```bash
+psql "$DB_URL" -v ON_ERROR_STOP=1 -f supabase/tests/sender_test.sql
+```
+
+```bash
+DB_URL=postgres://postgres@127.0.0.1:54329/mcwr bash supabase/tests/concurrency/run_concurrency.sh
+```
+
+Run the SQL tests against a **local or branch database only**. They roll back everything they do.
+
+The concurrency script refuses a non-local `DB_URL`. It writes test rows and sends only to a mock Graph API on 127.0.0.1.
