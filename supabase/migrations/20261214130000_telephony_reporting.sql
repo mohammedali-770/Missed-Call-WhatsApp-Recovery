@@ -1,12 +1,17 @@
 -- Phase 5: recovery reporting.
 --
--- "Recovered order" = an SMA order from the same number placed within 2 hours
--- after the WhatsApp message (missed_calls.sent_at). SMA's orders live in another
--- Supabase project, so they are copied in per message once its window has
--- closed: process-missed-calls calls telephony.attribution_due(), asks the SMA
--- order lookup for that number's orders in the window, and stores them with
+-- "Recovered order" = an order from the same number placed within 2 hours after
+-- the WhatsApp message (missed_calls.sent_at). Orders are placed at the Lazywait
+-- online store, outside this project, so they are copied in per message once its
+-- window has closed: process-missed-calls calls telephony.attribution_due(), asks
+-- the order lookup for that number's orders in the window, and stores them with
 -- telephony.record_attribution(). The window is enforced HERE, not trusted from
 -- the endpoint.
+--
+-- NO ORDER SOURCE IS CONNECTED YET (Lazywait has not confirmed a way to list
+-- orders by phone). Until a day has at least one attributed message, its
+-- recovered_* columns are NULL ("unknown"), never 0, so a dashboard cannot
+-- report "no recoveries" when the truth is "not measured".
 --
 -- Dry-run rows (skip_reason 'dry_run') are attributed the same way, from
 -- dry_run_at, and reported in SEPARATE columns: orders that came with no
@@ -22,7 +27,7 @@ create table telephony.recovered_orders (
   missed_call_id  bigint not null references telephony.missed_calls (id),
   -- 'sent' = after a real message; 'dry_run' = after a would-be message (baseline)
   kind            text not null check (kind in ('sent', 'dry_run')),
-  order_ref       text not null,          -- SMA order id
+  order_ref       text not null,          -- order id in the ordering system
   order_number    text,
   ordered_at      timestamptz not null,
   total           numeric(12, 2),
@@ -31,7 +36,7 @@ create table telephony.recovered_orders (
   constraint recovered_orders_once unique (missed_call_id, order_ref)
 );
 comment on table telephony.recovered_orders is
-  'SMA orders placed by the messaged number within 2 hours after the (real or dry-run) message. Append-only copy; SMA is the source of truth.';
+  'Orders placed by the messaged number within 2 hours after the (real or dry-run) message. Append-only copy; the ordering system (Lazywait) is the source of truth.';
 create index recovered_orders_mc_idx on telephony.recovered_orders (missed_call_id);
 
 create trigger recovered_orders_no_update_delete
@@ -97,7 +102,8 @@ $$;
 
 -- ---------------------------------------------------------------------------
 -- The report. Read-only; one row per Riyadh calendar day that had a missed call.
--- Cancelled SMA orders are not counted as recovered.
+-- Cancelled orders are not counted as recovered. recovered_* is NULL until at
+-- least one of the day's messages has been attributed (see header).
 -- ---------------------------------------------------------------------------
 create or replace view telephony.v_missed_call_recovery as
 with mc as (
@@ -128,16 +134,21 @@ select
   count(*) filter (where mc.skip_reason = 'ordered_after_call')   as cancelled_ordered,
   count(*) filter (where mc.status = 'failed')                    as failed,
   count(*) filter (where mc.status in ('pending', 'sending'))     as in_progress,
-  coalesce(sum(ro.sent_orders), 0)                                as recovered_orders,
-  count(*) filter (where ro.sent_orders > 0)                      as recovered_customers,
-  coalesce(sum(ro.sent_value), 0)::numeric(12, 2)                 as recovered_order_value,
+  case when bool_or(mc.status = 'sent' and mc.attributed_at is not null)
+       then coalesce(sum(ro.sent_orders), 0) end                  as recovered_orders,
+  case when bool_or(mc.status = 'sent' and mc.attributed_at is not null)
+       then count(*) filter (where ro.sent_orders > 0) end        as recovered_customers,
+  case when bool_or(mc.status = 'sent' and mc.attributed_at is not null)
+       then coalesce(sum(ro.sent_value), 0)::numeric(12, 2) end   as recovered_order_value,
   round(count(*) filter (where ro.sent_orders > 0)::numeric
         / nullif(count(*) filter (where mc.status = 'sent' and mc.attributed_at is not null), 0), 4)
                                                                   as recovery_rate,
   -- dry-run baseline: would-be messages and the orders that came anyway
   count(*) filter (where mc.skip_reason = 'dry_run')              as dry_run_would_send,
-  coalesce(sum(ro.dry_orders), 0)                                 as dry_run_orders_2h,
-  coalesce(sum(ro.dry_value), 0)::numeric(12, 2)                  as dry_run_order_value,
+  case when bool_or(mc.skip_reason = 'dry_run' and mc.attributed_at is not null)
+       then coalesce(sum(ro.dry_orders), 0) end                   as dry_run_orders_2h,
+  case when bool_or(mc.skip_reason = 'dry_run' and mc.attributed_at is not null)
+       then coalesce(sum(ro.dry_value), 0)::numeric(12, 2) end    as dry_run_order_value,
   -- messages whose order window is still open or not fetched yet: the
   -- recovered_* figures for this day are not final while this is > 0
   count(*) filter (where (mc.status = 'sent' or mc.skip_reason = 'dry_run') and mc.attributed_at is null)
@@ -147,7 +158,7 @@ left join ro on ro.missed_call_id = mc.id
 group by mc.day;
 
 comment on view telephony.v_missed_call_recovery is
-  'Missed-call recovery by Riyadh calendar day of the missed call. recovered_* = non-cancelled SMA orders from the same number within 2h after a real message; dry_run_* = the same after a would-be message (baseline). Figures for a day are final when attribution_pending = 0.';
+  'Missed-call recovery by Riyadh calendar day of the missed call. recovered_* = non-cancelled orders (Lazywait online store) from the same number within 2h after a real message, NULL while unmeasured; dry_run_* = the same after a would-be message (baseline). Figures for a day are final when attribution_pending = 0.';
 
 -- Long form of the same outcomes, for charts.
 create or replace view telephony.v_missed_call_outcomes as

@@ -11,9 +11,9 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 | 0 | Investigation | done |
 | 1 | Webhook receiver + raw event capture | **built and tested locally; waiting for the Supabase project** |
 | 2 | Missed-call detection | **built and tested on documented fields; queue/wait mapping provisional until real test calls** |
-| 3 | Sender (dry run) | **built and tested locally (dry run + concurrency proof); SMA order lookup not available yet** |
+| 3 | Sender (dry run) | **built and tested locally (dry run + concurrency proof); no order source connected yet** |
 | 4 | Go live | not started |
-| 5 | Reporting | **built and tested locally; recovered orders need the SMA order lookup** |
+| 5 | Reporting | **built and tested locally; recovered orders show NULL until an order source (Lazywait) is connected** |
 
 ## Layout
 
@@ -35,7 +35,7 @@ supabase/
     process-missed-calls/index.ts               sender entrypoint (cron-secret auth, Graph POST, DB)
     process-missed-calls/processor.ts           per-row steps (tested)
     _shared/whatsapp.ts                         template body + response handling (ported from SMA)
-    _shared/orderLookup.ts                      SMA order lookup client (endpoint not built yet)
+    _shared/orderLookup.ts                      order-source client, provider-neutral (no source connected yet)
     _shared/yeastarSignature.ts                 X-Signature verification
     _shared/yeastarEvent.ts                     envelope parsing (event_type, call_id)
     tests/yeastar_webhook_test.ts               deno task test
@@ -94,10 +94,10 @@ pg_cron runs `telephony.invoke_processor()` every minute. It POSTs to `process-m
    | live and no `template_name` | `skipped / not_configured` |
    | otherwise | `sending` (claim token, `attempts + 1`) |
 
-2. **SMA order lookup.** `ordered` → `cancelled / ordered_after_call`.
+2. **Order lookup** (when an order source is connected). `ordered` → `cancelled / ordered_after_call`.
 3. **Dry run.** If `dry_run` is on, nothing is sent: the exact Graph request is logged and the row becomes `skipped / dry_run`.
 4. **Live.**
-   - If the order lookup couldn't answer and `order_check_required` is on → `skipped / order_check_unavailable`.
+   - If the order lookup couldn't answer and `order_check_required` is on → `skipped / order_check_unavailable`. It's **off by default**, because no order source exists yet.
    - Otherwise the template is sent and `wamid` is stored.
 5. **`telephony.complete_send()`** records the outcome in the append-only `telephony.send_attempts`. A claim completes at most once.
 
@@ -107,9 +107,15 @@ pg_cron runs `telephony.invoke_processor()` every minute. It POSTs to `process-m
 - **Ambiguous outcomes are never retried.** A timeout or a worker that died mid-send ends `failed`, never re-sent.
 - **Proven by `tests/concurrency/run_concurrency.sh`.**
 
-**SMA order lookup (not built yet).** It's an SMA change. Contract in `_shared/orderLookup.ts`:
-- Request: `POST {phone_e164, since}` with a Bearer token.
-- Response: `{has_order: boolean}`.
+**Ordering and the order source.** Customers order at the **Lazywait online store**, `https://order.lazywait.com/store/spicymeal`. That URL is the template's static button, so `template_url_param` stays null.
+
+No order source is connected yet. Lazywait hasn't confirmed an API or webhook that lists orders by customer phone and date, online-store orders included. Until one exists:
+- The "ordered after the call" cancel can't run.
+- Recovered orders can't be measured.
+
+The contract an adapter has to answer is in `_shared/orderLookup.ts`:
+- Request: `POST {phone_e164, since, until?}`.
+- Response: `{has_order, orders[]}`.
 
 ## Reporting (Phase 5)
 
@@ -128,14 +134,14 @@ pg_cron runs `telephony.invoke_processor()` every minute. It POSTs to `process-m
 **`telephony.v_missed_call_outcomes`** has the same outcomes in long form (`day, status, reason, calls`), for charts.
 
 **What counts as recovered:**
-- A non-cancelled SMA order from the same number.
+- A non-cancelled order from the same number, at the Lazywait store.
 - Placed within **2 hours after the message** (`sent_at`).
 - `recovery_rate` is recovered customers ÷ sent messages whose window has been checked.
 
 **Dry-run baseline:** the same measure taken from would-be messages, when nothing was sent. It shows how many people order anyway.
 
 **How orders get in:**
-- SMA's orders are in another project.
+- Orders are in Lazywait, outside this project. Until an order source is connected, `recovered_*` and `dry_run_orders_*` are **NULL (not measured)**, never 0.
 - After a message's 2-hour window closes, each `process-missed-calls` run copies that number's orders in the window into the append-only `telephony.recovered_orders`.
 - The database enforces the window itself.
 - A day's figures are final when `attribution_pending = 0`.
@@ -175,7 +181,7 @@ Edge Function secrets (Dashboard → Edge Functions → Secrets):
 | `YEASTAR_WEBHOOK_SECRET` | now |
 | `PROCESS_MISSED_CALLS_SECRET` | now. Use a long random value, the same one as the Vault secret below. |
 | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | Phase 4 only. Preferably a separate System User token, not SMA's. |
-| `SMA_ORDER_LOOKUP_URL`, `SMA_ORDER_LOOKUP_TOKEN` | once SMA exposes the lookup |
+| `ORDER_LOOKUP_URL`, `ORDER_LOOKUP_TOKEN` | once an order source (Lazywait) is connected |
 
 Vault secrets (Dashboard → Project Settings → Vault), read by the cron job:
 

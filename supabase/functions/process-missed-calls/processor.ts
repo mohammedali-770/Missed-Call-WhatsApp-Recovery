@@ -4,7 +4,7 @@
  * (telephony.claim_due / complete_send); this file only orders the steps.
  *
  * Per claimed row:
- *   1. SMA order lookup        ordered -> 'ordered' (cancelled)
+ *   1. order lookup            ordered -> 'ordered' (cancelled)
  *   2. build the request       (the exact Graph body; logged in dry run)
  *   3. dry_run                 -> 'dry_run' (skipped), nothing is sent
  *   4. lookup unavailable and order_check_required -> 'order_check_unavailable'
@@ -127,7 +127,7 @@ export async function processBatch(deps: ProcessorDeps, limit = 20): Promise<Run
 
 // ---------------------------------------------------------------------------
 // Phase 5: recovery attribution. For messages whose 2-hour window has closed,
-// copy the number's SMA orders in that window. 'unavailable' leaves the row
+// copy the number's orders in that window. 'unavailable' leaves the row
 // for the next run.
 // ---------------------------------------------------------------------------
 export interface AttributionDue {

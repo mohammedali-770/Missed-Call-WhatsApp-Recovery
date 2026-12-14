@@ -10,8 +10,9 @@
 //   WHATSAPP_GRAPH_VERSION       optional, default v25.0 (what SMA runs)
 //   WHATSAPP_GRAPH_BASE          optional, default https://graph.facebook.com
 //                                (overridden only by the local concurrency test)
-//   SMA_ORDER_LOOKUP_URL/_TOKEN  optional until SMA exposes the lookup (used before
-//                                sending, and for recovery attribution afterwards)
+//   ORDER_LOOKUP_URL/_TOKEN      optional; no order source is connected yet (see
+//                                _shared/orderLookup.ts). Used before sending and
+//                                for recovery attribution afterwards.
 //   SUPABASE_DB_URL              provided by Supabase
 import postgres from 'npm:postgres@3.4.5';
 import { timingSafeEqual } from '../_shared/yeastarSignature.ts';
@@ -72,7 +73,7 @@ async function send(body: Record<string, unknown>): Promise<SendResult> {
   };
 }
 
-const lookupCfg = { url: Deno.env.get('SMA_ORDER_LOOKUP_URL'), token: Deno.env.get('SMA_ORDER_LOOKUP_TOKEN') };
+const lookupCfg = { url: Deno.env.get('ORDER_LOOKUP_URL'), token: Deno.env.get('ORDER_LOOKUP_TOKEN') };
 const lookupOrder = createOrderLookup(lookupCfg);
 const listOrders = createOrderLister(lookupCfg);
 

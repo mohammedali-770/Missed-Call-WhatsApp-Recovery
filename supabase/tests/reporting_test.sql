@@ -87,12 +87,21 @@ do $$ begin
   assert not exists (select 1 from telephony.recovered_orders where order_ref in ('o2', 'o3')), 'window enforced in DB';
 end $$;
 
+-- a day whose messages were never attributed reports NULL (unknown), not 0
+select pg_temp.mc('r.unmeasured', '+966500000010', '2026-12-12 13:00+03', 'sent', null, '2026-12-12 13:03+03');
+do $$ begin
+  assert (select recovered_orders is null and recovered_customers is null and recovered_order_value is null
+                 and recovery_rate is null and attribution_pending = 1 and messages_sent = 1
+          from telephony.v_missed_call_recovery where day = '2026-12-12'), 'unmeasured day must be NULL, not 0';
+end $$;
+
 -- attribution_due: only closed windows that were not fetched
 select pg_temp.mc('r.recent', '+966500000008', now() - interval '1 hour', 'sent', null, now() - interval '55 minutes');
 select pg_temp.mc('r.old',    '+966500000009', now() - interval '5 hours', 'sent', null, now() - interval '4 hours') as old \gset
 do $$ begin
-  assert (select array_agg(missed_call_id) from telephony.attribution_due(50))
-         = array[(select id from telephony.missed_calls where call_id = 'r.old')], 'only the closed, unfetched window is due';
+  assert (select array_agg(missed_call_id order by missed_call_id) from telephony.attribution_due(50))
+         = (select array_agg(id order by id) from telephony.missed_calls where call_id in ('r.old', 'r.unmeasured')),
+         'only closed, unfetched windows are due';
   assert (select attribution_pending from telephony.v_missed_call_recovery
           where day = (now() at time zone 'Asia/Riyadh')::date
              or day = ((now() - interval '5 hours') at time zone 'Asia/Riyadh')::date

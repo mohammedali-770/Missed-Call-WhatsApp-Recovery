@@ -1,23 +1,26 @@
 /**
- * "Did this number place an SMA order after the missed call?"
+ * "Did this number place an order after the missed call?" — provider-neutral.
  *
- * SMA's orders live in a DIFFERENT Supabase project, so this is an HTTP call to
- * a lookup endpoint that SMA has to expose (not built yet: it is an SMA change and
- * goes through SMA's own PR and approval rules). Contract this side expects:
+ * Customers order at the Lazywait online store (order.lazywait.com/store/spicymeal),
+ * so orders live in Lazywait, not in this project. No order source is connected
+ * yet: Lazywait has not confirmed an API or webhook that lists orders by customer
+ * phone and date, including online-store orders. Until one exists, both functions
+ * here answer 'unavailable' and nothing is guessed. When it does, an adapter
+ * (or a small proxy) answers this contract:
  *
- *   POST <SMA_ORDER_LOOKUP_URL>
- *   Authorization: Bearer <SMA_ORDER_LOOKUP_TOKEN>
+ *   POST <ORDER_LOOKUP_URL>
+ *   Authorization: Bearer <ORDER_LOOKUP_TOKEN>
  *   { "phone_e164": "+9665XXXXXXXX", "since": "<ISO-8601>", "until": "<ISO-8601>" (optional) }
  *   -> 200 { "has_order": true | false,
- *            "orders": [ { "order_ref": "<SMA orders.id>", "order_number": "SM-…",
+ *            "orders": [ { "order_ref": "<order id>", "order_number": "…",
  *                          "created_at": "<ISO-8601>", "total": 52.5, "status": "delivered" } ] }
  *
  * `has_order` covers [since, now) and is used before sending (Phase 3).
  * `orders` lists the orders in [since, until) and is used for recovery
  * reporting (Phase 5); the receiving database re-checks the window.
  *
- * SMA stores orders.customer_phone as 9665XXXXXXXX (no '+'); matching that is
- * the endpoint's job. Anything other than a clean 200 with a boolean is
+ * Matching the phone in whatever format the order system stores it is the
+ * endpoint's job. Anything other than a clean 200 with a boolean is
  * 'unavailable'; what that means for a send is decided by
  * settings.order_check_required (see process-missed-calls).
  */

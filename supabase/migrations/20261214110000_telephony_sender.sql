@@ -5,7 +5,7 @@
 --                                  FOR UPDATE SKIP LOCKED, re-runs every DB-side
 --                                  check, and moves each passing row to 'sending'
 --                                  with a fresh claim_token and attempts + 1;
---   2. outside the database        SMA order lookup, then WhatsApp send (or, in
+--   2. outside the database        order lookup, then WhatsApp send (or, in
 --                                  dry run, nothing is sent);
 --   3. telephony.complete_send()   records the outcome. It needs the row to still
 --                                  be 'sending' with the same claim_token, so a
@@ -57,12 +57,15 @@ create index missed_calls_caller_sent_idx on telephony.missed_calls (caller_e164
 -- settings: sender options
 -- ---------------------------------------------------------------------------
 alter table telephony.settings
-  -- If the SMA order lookup cannot answer (not configured / error), a LIVE send
-  -- is skipped with 'order_check_unavailable' rather than risk messaging someone
-  -- who just ordered. Dry runs log the gap and carry on.
-  add column order_check_required boolean not null default true,
+  -- Orders are placed at the Lazywait online store, and no order source is
+  -- connected yet, so the check is OFF by default: a live send does not wait
+  -- for it. Turn it on once an order lookup exists; then, if the lookup cannot
+  -- answer, a live send is skipped with 'order_check_unavailable' rather than
+  -- risk messaging someone who just ordered. Dry runs always log the result.
+  add column order_check_required boolean not null default false,
   -- Optional dynamic part of the template's URL button (e.g. an attribution ref).
-  -- Null = the template's button URL is static and no button parameter is sent.
+  -- Null (default) = the button URL is static, set in the template itself
+  -- (https://order.lazywait.com/store/spicymeal), and no parameter is sent.
   -- '{id}' is replaced with the missed_calls id.
   add column template_url_param text;
 
