@@ -13,7 +13,7 @@ Backend: a **dedicated Supabase project** (not the SMA project). Times are Asia/
 | 2 | Missed-call detection | **built and tested on documented fields; queue/wait mapping provisional until real test calls** |
 | 3 | Sender (dry run) | **built and tested locally (dry run + concurrency proof); no order source connected yet** |
 | 4 | Go live | not started |
-| 5 | Reporting | **built and tested locally; recovered orders show NULL until an order source (Lazywait) is connected** |
+| 5 | Reporting | **built and tested locally; 24h callback recovery measured from PBX data; recovered orders show NULL until an order source (Lazywait) is connected** |
 
 ## Layout
 
@@ -25,6 +25,7 @@ supabase/
   migrations/20261214110000_telephony_sender.sql
   migrations/20261214120000_telephony_cron.sql
   migrations/20261214130000_telephony_reporting.sql
+  migrations/20261214140000_telephony_callback_recovery.sql   telephony.calls + 24h callback columns
   tests/missed_call_detection_test.sql          psql -f (runs in a rolled-back transaction)
   tests/sender_test.sql                         psql -f (runs in a rolled-back transaction)
   tests/reporting_test.sql                      psql -f (runs in a rolled-back transaction)
@@ -129,7 +130,9 @@ The contract an adapter has to answer is in `_shared/orderLookup.ts`:
 | Other states | `failed`, `in_progress` |
 | Recovery | `recovered_orders`, `recovered_customers`, `recovered_order_value`, `recovery_rate` |
 | Dry-run baseline | `dry_run_would_send`, `dry_run_orders_2h`, `dry_run_order_value` |
-| Completeness | `attribution_pending` |
+| Callback within 24h (sent) | `callback_called_again_24h`, `callback_reached_24h`, `callback_reached_rate_24h` |
+| Callback within 24h (dry run) | `dry_run_called_again_24h`, `dry_run_reached_24h`, `dry_run_reached_rate_24h` |
+| Completeness | `attribution_pending`, `callback_window_open` |
 
 **`telephony.v_missed_call_outcomes`** has the same outcomes in long form (`day, status, reason, calls`), for charts.
 
@@ -146,7 +149,15 @@ The contract an adapter has to answer is in `_shared/orderLookup.ts`:
 - The database enforces the window itself.
 - A day's figures are final when `attribution_pending = 0`.
 
-**Access:** the dashboard reads through the NOLOGIN role `telephony_report_reader`. It can select the two views and nothing else, and the views expose no phone numbers. The owner creates the login:
+**24h callback recovery** (needs no order source, works from PBX data alone):
+- **Called again:** an inbound call from the same number within 24 hours after the message (`sent_at`, or `dry_run_at` for the baseline).
+- **Reached:** one of those calls was ANSWERED.
+- `callback_reached_rate_24h` = reached ÷ messages whose 24h window has closed. Messages still inside their window are counted in `callback_window_open`, so a day's callback figures are final when it is 0.
+- This matches the "called again / reached" recovery in the existing call-center dashboard.
+- Every 30012 call (inbound and outbound, answered or not) is kept in **`telephony.calls`**, one row per `call_id`, written by the same `pbx_events` trigger. The send-time "answered after the call" check (`answered_since`) now reads this table instead of scanning raw events. `telephony.reprocess_events()` refreshes it too.
+- Provisional: "called again" counts any inbound call from the number. Once the real test calls show the queue field, it may be narrowed to queue 6400.
+
+**Access:** the dashboard reads through the NOLOGIN role `telephony_report_reader`. It can select the two views and nothing else (not `telephony.calls`), and the views expose no phone numbers. The owner creates the login:
 
 ```sql
 create role call_center_dashboard login password '<strong password>' in role telephony_report_reader;

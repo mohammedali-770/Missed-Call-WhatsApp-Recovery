@@ -52,6 +52,21 @@ select telephony.record_attribution(:dry1, '[
   {"order_ref":"o7","created_at":"2026-12-10T15:00:00+03:00","total":70,"status":"delivered"}
 ]'::jsonb);
 
+-- 24h callback recovery fixtures: CDRs through the real trigger (-> telephony.calls)
+create function pg_temp.cdr(call_id text, caller text, riyadh text, status text, dur int default 40) returns void
+language sql as $$
+  insert into telephony.pbx_events (event_type, call_id, payload, signature_valid, body_sha256)
+  values (30012, call_id, jsonb_build_object('type', 30012, 'msg', jsonb_build_object(
+      'call_id', call_id, 'type', 'Inbound', 'status', status, 'call_from', caller, 'call_to', '6400',
+      'call_duration', dur, 'talk_duration', case when status = 'ANSWERED' then 30 else 0 end,
+      'time_start', riyadh)),
+    true, encode(sha256(convert_to(call_id, 'UTF8')), 'hex')) $$;
+select pg_temp.cdr('cb.before',  '0500000001', '2026-12-10 13:01:00', 'ANSWERED');   -- before sent1's message: ignored
+select pg_temp.cdr('cb.1',       '0500000001', '2026-12-10 20:00:00', 'ANSWERED');   -- sent1: called again + reached
+select pg_temp.cdr('cb.2',       '0500000002', '2026-12-11 10:00:00', 'ABANDONED', 3); -- sent2: called again (3s hang-up: no new missed row), not reached
+select pg_temp.cdr('cb.3.late',  '0500000003', '2026-12-12 01:00:00', 'ANSWERED');   -- sent3: after 24h, ignored
+select pg_temp.cdr('cb.dry',     '0500000004', '2026-12-10 18:00:00', 'ANSWERED');   -- dry-run baseline: reached
+
 \o
 \echo '== v_missed_call_recovery =='
 \pset footer off
@@ -87,6 +102,22 @@ do $$ begin
   assert not exists (select 1 from telephony.recovered_orders where order_ref in ('o2', 'o3')), 'window enforced in DB';
 end $$;
 
+do $$
+declare d10 record; d11 record;
+begin
+  select * into d10 from telephony.v_missed_call_recovery where day = '2026-12-10';
+  select * into d11 from telephony.v_missed_call_recovery where day = '2026-12-11';
+  assert (select count(*) from telephony.calls where call_id like 'cb.%') = 5, 'calls table filled by the trigger';
+  assert d10.callback_called_again_24h = 2 and d10.callback_reached_24h = 1 and d10.callback_reached_rate_24h = 0.5000,
+    format('day 10 callbacks %s/%s/%s', d10.callback_called_again_24h, d10.callback_reached_24h, d10.callback_reached_rate_24h);
+  assert d11.callback_called_again_24h = 0 and d11.callback_reached_rate_24h = 0, 'call after 24h not counted';
+  assert d10.dry_run_called_again_24h = 1 and d10.dry_run_reached_24h = 1 and d10.dry_run_reached_rate_24h = 1.0000;
+  assert d10.callback_window_open = 0;
+  -- the send-time check reads telephony.calls too
+  assert telephony.answered_since('+966500000001', '2026-12-10 13:03+03');
+  assert not telephony.answered_since('+966500000002', '2026-12-10 23:53+03'), 'abandoned callback is not answered';
+end $$;
+
 -- a day whose messages were never attributed reports NULL (unknown), not 0
 select pg_temp.mc('r.unmeasured', '+966500000010', '2026-12-12 13:00+03', 'sent', null, '2026-12-12 13:03+03');
 do $$ begin
@@ -102,6 +133,7 @@ do $$ begin
   assert (select array_agg(missed_call_id order by missed_call_id) from telephony.attribution_due(50))
          = (select array_agg(id order by id) from telephony.missed_calls where call_id in ('r.old', 'r.unmeasured')),
          'only closed, unfetched windows are due';
+  assert (select sum(callback_window_open) from telephony.v_missed_call_recovery) >= 1, 'recent message: window open';
   assert (select attribution_pending from telephony.v_missed_call_recovery
           where day = (now() at time zone 'Asia/Riyadh')::date
              or day = ((now() - interval '5 hours') at time zone 'Asia/Riyadh')::date
@@ -121,6 +153,11 @@ do $$ begin
   begin
     perform * from telephony.recovered_orders;
     raise exception 'reader could read recovered_orders';
+  exception when insufficient_privilege then null;
+  end;
+  begin
+    perform * from telephony.calls;
+    raise exception 'reader could read calls';
   exception when insufficient_privilege then null;
   end;
 end $$;
