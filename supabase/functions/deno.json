@@ -1,0 +1,6 @@
+{
+  "tasks": {
+    "test": "deno test --allow-env --allow-read --allow-run=openssl tests/"
+  },
+  "lint": { "rules": { "exclude": ["no-explicit-any", "no-import-prefix"] } }
+}

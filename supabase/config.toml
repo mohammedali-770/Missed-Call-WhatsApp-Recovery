@@ -1,0 +1,19 @@
+# Supabase CLI config for the missed-call recovery project.
+# project_id is a local label only; the real project is linked later with
+# `supabase link --project-ref <ref>`.
+project_id = "missed-call-whatsapp-recovery"
+
+[api]
+# The Data API serves ONLY these schemas. `telephony` is deliberately absent:
+# it is reached by Edge Functions over a direct Postgres connection only.
+schemas = ["public", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+
+[db]
+major_version = 17
+
+# Yeastar PBX webhook. The PBX cannot send a JWT; every request is
+# authenticated inside the function by X-Signature
+# (Base64 HMAC-SHA256 of the raw body, secret YEASTAR_WEBHOOK_SECRET).
+[functions.yeastar-webhook]
+verify_jwt = false
